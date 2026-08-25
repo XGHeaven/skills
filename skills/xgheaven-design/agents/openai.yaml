@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Xgheaven 设计规范'
+  short_description: '为通用界面设计和实现提供一致、可访问且清晰的交互约束'
+  default_prompt: '请使用 $xgheaven-design 设计或检查这个界面的交互。'
