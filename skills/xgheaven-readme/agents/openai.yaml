@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Xgheaven README 优化'
+  short_description: '整理项目介绍、快速开始和关键功能，将开发说明拆分为独立文档'
+  default_prompt: '请使用 $xgheaven-readme 优化这个项目的 README。'
