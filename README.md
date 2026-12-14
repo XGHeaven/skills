@@ -20,10 +20,12 @@
 
 ## Skills
 
-| Skill                                     | 说明                                                                              |
-| ----------------------------------------- | --------------------------------------------------------------------------------- |
-| [xgheaven-design](skills/xgheaven-design) | Xgheaven 的通用 UI 设计与交互规范，包括图标按钮提示和对浏览器原生弹窗的替代约束。 |
-| [xgheaven-readme](skills/xgheaven-readme) | 编写和优化面向使用者的 README，并将项目开发说明拆分到独立文档。                   |
+| Skill                                                 | 说明                                                                              |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [xgheaven-design](skills/xgheaven-design)             | Xgheaven 的通用 UI 设计与交互规范，包括图标按钮提示和对浏览器原生弹窗的替代约束。 |
+| [xgheaven-readme](skills/xgheaven-readme)             | 编写和优化面向使用者的 README，并将项目开发说明拆分到独立文档。                   |
+| [qwen-token-plan-image](skills/qwen-token-plan-image) | 通过千问 Token Plan 生成或编辑图片，并下载到本地。                                |
+| [qwen-token-plan-video](skills/qwen-token-plan-video) | 通过千问 Token Plan 使用 HappyWan 生成、编辑或延长视频，支持续查任务和下载。      |
 
 ## 添加 Skill
 
