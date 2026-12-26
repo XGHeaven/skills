@@ -8,15 +8,35 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 
+# https://platform.qianwenai.com/docs/token-plan/best-practices/video-generation
 BASE_URL = "https://token-plan.maas.qianwenaiapi.com"
+API_ORIGINS = {
+    BASE_URL,
+    "https://token-plan.cn-beijing.maas.aliyuncs.com",
+    "https://token-plan.maas.qwencloudapi.com",
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com",
+}
+# https://platform.qianwenai.com/docs/api-reference/more/upload-file-get-temporary-url
+OSS_HOST = re.compile(r"dashscope-(file|result)-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward credentials or uploads to a different destination.
+        return None
+
+
+HTTP = urllib.request.build_opener(NoRedirect)
 TASKS = ("auto", "reference", "edit", "extend")
 MODELS = ("happywan", "happywan-prime")
 RESOLUTIONS = ("480P", "720P", "1080P")
@@ -60,7 +80,24 @@ def api_key() -> str:
 
 
 def base_url() -> str:
-    return os.environ.get("QWEN_TOKEN_PLAN_BASE_URL", BASE_URL).rstrip("/")
+    origin = os.environ.get("QWEN_TOKEN_PLAN_BASE_URL", BASE_URL).rstrip("/")
+    if origin not in API_ORIGINS:
+        fail("QWEN_TOKEN_PLAN_BASE_URL must be an approved Token Plan HTTPS origin.")
+    return origin
+
+
+def check_storage_url(url: str, kind: str) -> None:
+    if not isinstance(url, str) or not url.startswith("https://") or any(c.isspace() for c in url):
+        fail("Expected an HTTPS storage URL.")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        fail("Invalid storage URL.")
+    match = OSS_HOST.fullmatch(parsed.netloc)
+    if not match or match.group(1) != kind:
+        fail("Unapproved storage host.")
+    if kind == "file" and (parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        fail("Expected an upload origin without a path or query.")
 
 
 def parse_media(values: list[str]) -> list[tuple[str, str]]:
@@ -191,9 +228,9 @@ def upload_file(api: str, model: str, path: Path) -> str:
         ("key", key),
         ("success_action_status", "200"),
     ]
-    status, body = post_multipart(policy["upload_host"], fields, filename, path.read_bytes())
+    status, _ = post_multipart(policy["upload_host"], fields, filename, path.read_bytes())
     if status != 200:
-        fail(f"Upload failed ({status}): {body[:500]}")
+        fail(f"Upload failed (HTTP {status}).")
     return f"oss://{key}"
 
 
@@ -212,9 +249,9 @@ def get_upload_policy(api: str, model: str) -> dict:
         extra_headers={"Content-Type": "application/json"},
         timeout=60,
     )
-    if status != 200:
-        fail(f"Upload policy failed ({status}): {body}")
-    payload = json.loads(body)
+    if status == 404:
+        fail("Upload policy unavailable (HTTP 404). Use a supported media URL instead.")
+    payload = parse_api_body(status, body)
     data = payload.get("data", payload)
     required = (
         "upload_dir",
@@ -228,6 +265,7 @@ def get_upload_policy(api: str, model: str) -> dict:
     missing = [name for name in required if name not in data]
     if missing:
         fail("Upload policy response is missing required fields.")
+    check_storage_url(data["upload_host"], "file")
     return data
 
 
@@ -278,12 +316,12 @@ def request_json(
 
 def read_response(request: urllib.request.Request, timeout: int) -> tuple[int, str]:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with HTTP.open(request, timeout=timeout) as response:
             return response.status, response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode("utf-8", errors="replace")
-    except urllib.error.URLError as error:
-        fail(f"Request failed: {error.reason}")
+    except (OSError, HTTPException, ValueError):
+        fail("Request failed. Check the network and retry only if the task was not submitted.")
 
 
 def build_payload(args: argparse.Namespace, media: list[dict]) -> dict:
@@ -321,8 +359,8 @@ def submit(api: str, payload: dict, resolve_oss: bool) -> str:
     )
     data = parse_api_body(status, body)
     task_id = data.get("output", {}).get("task_id")
-    if not task_id:
-        fail(f"Submit response has no task_id: {body}")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task_id):
+        fail("Submit response has no valid task_id.")
     log(f"任务已提交：{task_id}")
     return task_id
 
@@ -331,11 +369,11 @@ def parse_api_body(status: int, body: str) -> dict:
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
-        fail(f"{status}: {body}")
+        fail(f"Invalid response (HTTP {status}).")
+    if not isinstance(data, dict):
+        fail("Expected a JSON object.")
     if status != 200:
-        code = data.get("code", status)
-        message = data.get("message", body)
-        fail(f"{code}: {message}")
+        fail(f"Token Plan request failed (HTTP {status}).")
     return data
 
 
@@ -347,23 +385,24 @@ def poll(api: str, task_id: str, timeout: int, interval: int) -> dict:
         data = parse_api_body(status, body)
         output = data.get("output", {})
         task_status = output.get("task_status", "")
+        if task_status not in ("PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"):
+            fail("Unrecognized task status.")
         log(f"任务状态：{task_status}")
         if task_status == "SUCCEEDED":
             return data
         if task_status in {"FAILED", "CANCELED", "UNKNOWN"}:
-            code = output.get("code", task_status)
-            message = output.get("message", "")
-            fail(f"{code}: {message}".rstrip(": "))
+            fail(f"Task ended with status {task_status}.")
         if time.monotonic() >= deadline:
             fail(f"Timed out after {timeout}s. Query later with --query {task_id}")
         time.sleep(interval)
 
 
 def download(url: str, destination: Path) -> None:
+    check_storage_url(url, "result")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(destination.suffix + ".part")
     try:
-        with urllib.request.urlopen(url, timeout=300) as response, temporary.open("wb") as handle:
+        with HTTP.open(url, timeout=300) as response, temporary.open("wb") as handle:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -380,11 +419,11 @@ def finish(data: dict, video_path: Path, last_frame: str | None) -> None:
     output = data["output"]
     video_url = output.get("video_url")
     if not video_url:
-        fail(f"Succeeded without video_url: {json.dumps(output, ensure_ascii=False)}")
+        fail("Succeeded without video_url.")
     try:
         download(video_url, video_path)
-    except Exception as error:
-        fail(f"Download failed: {error}. URL: {video_url}")
+    except Exception:
+        fail("Video download failed. Resume with --query and the same task ID.")
 
     frame_path = None
     frame_url = output.get("last_frame_url")
@@ -394,8 +433,8 @@ def finish(data: dict, video_path: Path, last_frame: str | None) -> None:
         frame_path = Path(last_frame) if last_frame != "auto" else video_path.with_suffix(".jpg")
         try:
             download(frame_url, frame_path)
-        except Exception as error:
-            fail(f"Last frame download failed: {error}. URL: {frame_url}")
+        except Exception:
+            fail("Last frame download failed. Resume with --query and the same task ID.")
 
     print(
         json.dumps(
@@ -421,7 +460,7 @@ def parser() -> argparse.ArgumentParser:
         epilog=(
             "Environment variables:\n"
             "  QWEN_TOKEN_PLAN_API_KEY   Required Token Plan API key (sk-sp- prefix).\n"
-            f"  QWEN_TOKEN_PLAN_BASE_URL  Optional trusted HTTPS endpoint (default: {BASE_URL})."
+            f"  QWEN_TOKEN_PLAN_BASE_URL  Optional approved Token Plan origin (default: {BASE_URL})."
         ),
     )
     cli.add_argument("--prompt", default="")
