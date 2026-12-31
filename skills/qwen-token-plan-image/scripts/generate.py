@@ -14,8 +14,11 @@ import urllib.request
 from pathlib import Path
 
 BASE_URL = "https://token-plan.maas.qianwenaiapi.com"
+DEFAULT_MODEL = "qwen-image-3.0-pro"
+EDIT_MODEL = "qwen-image-3.5"
 MODELS = (
-    "qwen-image-3.0-pro",
+    DEFAULT_MODEL,
+    EDIT_MODEL,
     "qwen-image-2.0-pro",
     "qwen-image-2.0",
     "wan2.7-image",
@@ -34,7 +37,6 @@ IMAGE_EXT = {
 IMAGE_LIMIT = 10 * 1024 * 1024
 MIN_PIXELS = 512 * 512
 MAX_PIXELS = 2048 * 2048
-MAX_IMAGES = 3
 
 
 def log(message: str) -> None:
@@ -178,6 +180,10 @@ def build_payload(args: argparse.Namespace, images: list[str]) -> dict:
         parameters["size"] = args.size
     if args.negative_prompt:
         parameters["negative_prompt"] = args.negative_prompt
+    if args.force_rgba:
+        parameters["force_rgba"] = True
+    if args.consistent_edit:
+        parameters["consistent_edit"] = True
     if args.seed is not None:
         parameters["seed"] = args.seed
     return {
@@ -198,11 +204,14 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     cli.add_argument("--prompt", required=True)
-    cli.add_argument("--model", default="qwen-image-3.0-pro")
+    cli.add_argument("--model", choices=MODELS, default=DEFAULT_MODEL, help=f"Default: {DEFAULT_MODEL}")
     cli.add_argument("--size", default="")
-    cli.add_argument("--image", action="append", default=[])
+    cli.add_argument("--image", action="append", default=[], help="Repeat for reference images (up to 10 for 3.5, otherwise 3)")
     cli.add_argument("--n", type=int, default=1)
-    cli.add_argument("--negative-prompt", default="")
+    cli.add_argument("--negative-prompt", default="", help="Not supported by qwen-image-3.5")
+    edit = cli.add_mutually_exclusive_group()
+    edit.add_argument("--force-rgba", action="store_true", help="Request transparent PNG output (3.5 only)")
+    edit.add_argument("--consistent-edit", action="store_true", help="Continue editing a previous RGB result passed via --image (3.5 only)")
     cli.add_argument("--prompt-extend", action=argparse.BooleanOptionalAction, default=True)
     cli.add_argument("--watermark", action="store_true")
     cli.add_argument("--seed", type=int)
@@ -212,9 +221,15 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = parser().parse_args()
-    if args.model not in MODELS:
-        fail(f"model must be one of: {', '.join(MODELS)}.")
+    cli = parser()
+    args = cli.parse_args()
+    if args.model == EDIT_MODEL:
+        if args.negative_prompt:
+            cli.error(f"{EDIT_MODEL} does not support --negative-prompt.")
+        if args.consistent_edit and not args.image:
+            cli.error("--consistent-edit requires a previous RGB result via --image.")
+    elif args.force_rgba or args.consistent_edit:
+        cli.error(f"--force-rgba and --consistent-edit require --model {EDIT_MODEL}.")
     if not args.prompt.strip():
         fail("Provide --prompt.")
     if len(args.negative_prompt) > 500:
@@ -223,11 +238,12 @@ def main() -> None:
         fail("n must be an integer from 1 to 6.")
     if args.seed is not None and not 0 <= args.seed <= 2147483647:
         fail("seed must be an integer from 0 to 2147483647.")
-    if len(args.image) > MAX_IMAGES:
-        fail(f"at most {MAX_IMAGES} input images.")
+    max_images = 10 if args.model == EDIT_MODEL else 3
+    if len(args.image) > max_images:
+        fail(f"{args.model} accepts at most {max_images} input images.")
     if args.size:
         args.size = parse_size(args.size)
-    elif not args.image:
+    elif not args.image and args.model != EDIT_MODEL:
         args.size = "1024*1024"
     for source in args.image:
         if not is_remote(source):
